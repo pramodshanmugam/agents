@@ -8,7 +8,7 @@ from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, Worke
 from livekit import rtc
 from livekit.agents.voice.room_io import RoomOutputOptions
 from livekit.plugins.avatalk.avatar import AvatarSession
-from livekit.plugins import elevenlabs
+from livekit.plugins import elevenlabs, deepgram, openai
 
 
 logger = logging.getLogger("avatalk-avatar-example")
@@ -31,13 +31,33 @@ async def entrypoint(ctx: JobContext):
         api_key=elevenlabs_api_key,
     )
     
+    # Create Deepgram STT with API key (bypasses LiveKit gateway to avoid rate limiting)
+    deepgram_api_key = os.getenv("DEEPGRAM_API_KEY")
+    if not deepgram_api_key:
+        raise ValueError("DEEPGRAM_API_KEY is not set")
+    
+    custom_stt = deepgram.STT(
+        model="nova-2",
+        api_key=deepgram_api_key,
+    )
+    
+    # Create OpenAI LLM with API key (bypasses LiveKit gateway to avoid quota limits)
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+    if not openai_api_key:
+        raise ValueError("OPENAI_API_KEY is not set")
+    
+    custom_llm = openai.LLM(
+        model="gpt-4.1-mini",
+        api_key=openai_api_key,
+    )
+    
     session = AgentSession(
         # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
         # See all available models at https://docs.livekit.io/agents/models/stt/
-        stt="deepgram/nova-2",
+        stt=custom_stt,
         # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
         # See all available models at https://docs.livekit.io/agents/models/llm/
-        llm="openai/gpt-4.1-mini",
+        llm=custom_llm,
         # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
         # Pass the custom TTS instance directly
         tts=custom_tts,

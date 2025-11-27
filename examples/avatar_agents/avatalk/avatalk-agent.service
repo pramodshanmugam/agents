@@ -1,0 +1,21 @@
+[Unit]
+Description=Avatalk LiveKit Agent Worker
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/agents/examples/avatar_agents/avatalk
+Environment="PATH=/home/ubuntu/agents/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/home/ubuntu/agents/.venv/bin/python agent_worker.py dev
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+
+
+
