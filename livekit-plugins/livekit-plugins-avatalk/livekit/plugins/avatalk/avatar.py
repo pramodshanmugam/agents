@@ -134,19 +134,21 @@ class AvatarSession:
             raise ValueError("AVATALK_WS_URL must be set")
         self._auth_token = auth_token or os.getenv("AVATALK_AUTH")
         self._img_size = img_size or int(os.getenv("AVATALK_IMG_SIZE", str(DEFAULT_IMG_SIZE)))
-        self._fps = fps or int(os.getenv("AVATALK_FPS", "15"))
+        self._fps = fps or int(os.getenv("AVATALK_FPS", "16"))
         self._conn_options = conn_options
 
         self._video_source: Optional[rtc.VideoSource] = None
         self._video_pub: Optional[rtc.LocalTrackPublication] = None
         self._ws: Optional[AvatalkWSClient] = None
         self._first_frame_received: bool = False
-        self._placeholder_task: Optional[asyncio.Task] = None
+        self._frame_queue: asyncio.Queue[tuple[bytes, str]] = asyncio.Queue()
+        self._render_task: Optional[asyncio.Task] = None
         # Event for external consumers to wait until first frame arrives per utterance
         self.first_frame_event: asyncio.Event = asyncio.Event()
+        # Event to signal that the first frame of a generatd sequence has been rendered
+        self.first_frame_rendered_event: asyncio.Event = asyncio.Event()
         # Gated start so we can buffer frames and release when audio starts
         self.allow_video_event: asyncio.Event = asyncio.Event()
-        self._buffered_rgba_frames: list[bytes] = []
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         # Ensure room is connected before publishing
@@ -166,19 +168,17 @@ class AvatarSession:
         video_options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
         self._video_pub = await room.local_participant.publish_track(video_track, video_options)
 
-        # Start placeholder frames so track is immediately visible
-        async def _placeholder_loop() -> None:
-            if not self._video_source:
-                return
-            color = bytes([0, 0, 0, 255])
-            buf = bytearray(self._img_size * self._img_size * 4)
-            while not self._first_frame_received:
-                buf[:] = color * self._img_size * self._img_size
-                frame = rtc.VideoFrame(self._img_size, self._img_size, rtc.VideoBufferType.RGBA, buf)
-                self._video_source.capture_frame(frame)
-                await asyncio.sleep(0.2)
+        # Start paced render loop
+        self._render_task = asyncio.create_task(self._render_loop())
 
-        self._placeholder_task = asyncio.create_task(_placeholder_loop())
+        # Seed the queue with placeholders if needed, or let render loop handle idle?
+        # Actually, for idle loop to work via WS, we just rely on incoming frames.
+        # But we need an initial placeholder until WS connects?
+        # The render loop will wait for queue items.
+        # Let's push some black frames initially or just wait.
+        # The original code had a placeholder loop.
+        # Let's keep a simple check: if queue is empty and we haven't received first frame, show black.
+        # BUT, better to just let the WS idle frames come in.
 
         # Prepare WS connection
         # Try to include room/identity for observability on the gateway side
@@ -197,8 +197,8 @@ class AvatarSession:
             fps=self._fps,
         )
 
-        # Frame callback: decode JPEG → RGBA → push to video source
-        def _on_frame(jpeg_bytes: bytes) -> None:
+        # Frame callback: decode JPEG → RGBA → push to queue
+        def _on_frame(jpeg_bytes: bytes, stream: str) -> None:
             if not self._video_source:
                 return
             with Image.open(io.BytesIO(jpeg_bytes)) as im:
@@ -207,15 +207,10 @@ class AvatarSession:
                 if im.size != (self._img_size, self._img_size):
                     im = im.resize((self._img_size, self._img_size))
                 rgba = im.tobytes()
-
-            if not self.allow_video_event.is_set():
-                # Buffer until audio start
-                self._buffered_rgba_frames.append(rgba)
-            else:
-                frame = rtc.VideoFrame(self._img_size, self._img_size, rtc.VideoBufferType.RGBA, rgba)
-                self._video_source.capture_frame(frame)
-            if not self._first_frame_received:
-                self._first_frame_received = True
+            
+            self._frame_queue.put_nowait((rgba, stream))
+            
+            if stream == "generated":
                 if not self.first_frame_event.is_set():
                     self.first_frame_event.set()
 
@@ -224,23 +219,67 @@ class AvatarSession:
         # Audio mirroring disabled to preserve exact room playback timing.
         # We'll add a TTS-stage mirror (out-of-band) separately.
 
+    async def _render_loop(self) -> None:
+        if not self._video_source:
+            return
+        
+        # Initial placeholder (black)
+        color = bytes([0, 0, 0, 255])
+        buf = bytearray(self._img_size * self._img_size * 4)
+        buf[:] = color * self._img_size * self._img_size
+        frame = rtc.VideoFrame(self._img_size, self._img_size, rtc.VideoBufferType.RGBA, buf)
+        self._video_source.capture_frame(frame)
+
+        interval = 1.0 / self._fps
+        next_tick = asyncio.get_event_loop().time() + interval
+
+        while True:
+            try:
+                # Wait for next frame
+                rgba, stream = await self._frame_queue.get()
+                
+                # If it's a generated frame, enforce the gate
+                if stream == "generated":
+                    await self.allow_video_event.wait()
+                
+                frame = rtc.VideoFrame(self._img_size, self._img_size, rtc.VideoBufferType.RGBA, rgba)
+                self._video_source.capture_frame(frame)
+
+                if stream == "generated" and not self.first_frame_rendered_event.is_set():
+                    self.first_frame_rendered_event.set()
+                
+                # Drift-corrected pacing
+                now = asyncio.get_event_loop().time()
+                delay = next_tick - now
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                
+                # Advance target time
+                next_tick += interval
+                # Safety: if we fell waaaaay behind (e.g. stalled for 1s), jump ahead
+                # to avoid a burst of 0-sleep frames to catch up.
+                if next_tick < now - 0.5:
+                    next_tick = now + interval
+                
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(0.1)
+
     async def start_video_now(self) -> None:
-        """Allow video frames to start and flush any buffered frames paced at ~15 FPS."""
+        """Signal that audio has started and generated frames can be rendered."""
         if not self.allow_video_event.is_set():
             self.allow_video_event.set()
-            if self._video_source and self._buffered_rgba_frames:
-                for rgba in self._buffered_rgba_frames:
-                    frame = rtc.VideoFrame(self._img_size, self._img_size, rtc.VideoBufferType.RGBA, rgba)
-                    self._video_source.capture_frame(frame)
-                    await asyncio.sleep(1.0 / float(self._fps))
-                self._buffered_rgba_frames.clear()
 
     async def aclose(self) -> None:
         if self._ws:
             await self._ws.close()
         if self._video_pub:
             await self._video_pub.unpublish()
-        if self._placeholder_task:
-            self._placeholder_task.cancel()
-
+        if self._render_task:
+            self._render_task.cancel()
+            try:
+                await self._render_task
+            except asyncio.CancelledError:
+                pass
 

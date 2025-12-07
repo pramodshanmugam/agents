@@ -115,6 +115,11 @@ Always provide concise, visitor-friendly responses. Mention practical details li
             # Reset events and send to Avatalk
             if hasattr(avatar, "first_frame_event"):
                 avatar.first_frame_event = asyncio.Event()
+            if hasattr(avatar, "allow_video_event"):
+                avatar.allow_video_event = asyncio.Event()
+            if hasattr(avatar, "first_frame_rendered_event"):
+                avatar.first_frame_rendered_event = asyncio.Event()
+                
             try:
                 from livekit.plugins.avatalk.ws_client import AvatalkWSClient  # type: ignore
                 ws = getattr(avatar, "_ws", None)
@@ -124,10 +129,9 @@ Always provide concise, visitor-friendly responses. Mention practical details li
                 pass
             # Allow video to start now and flush buffered frames paced to FPS
             if hasattr(avatar, "start_video_now"):
-                await avatar.start_video_now()  # type: ignore
+                asyncio.create_task(avatar.start_video_now())  # type: ignore
             # Play frames to room with natural pacing
             for f in frames:
-                await asyncio.sleep(max(0.0, f.duration))
                 yield f
 
     await session.start(

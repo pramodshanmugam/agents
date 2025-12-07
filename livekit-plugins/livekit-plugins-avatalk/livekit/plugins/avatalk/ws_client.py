@@ -26,9 +26,9 @@ class AvatalkWSClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._recv_task: Optional[asyncio.Task[Any]] = None
-        self._on_frame: Optional[Callable[[bytes], None]] = None
+        self._on_frame: Optional[Callable[[bytes, str], None]] = None
 
-    async def connect(self, *, on_frame: Callable[[bytes], None]) -> None:
+    async def connect(self, *, on_frame: Callable[[bytes, str], None]) -> None:
         self._on_frame = on_frame
         self._session = aiohttp.ClientSession()
         url = self._url
@@ -58,7 +58,8 @@ class AvatalkWSClient:
                 if isinstance(b64, str) and self._on_frame:
                     try:
                         jpeg = base64.b64decode(b64)
-                        self._on_frame(jpeg)
+                        stream = data.get("stream", "unknown")
+                        self._on_frame(jpeg, stream)
                     except Exception:
                         # decoding/rendering issue
                         pass
