@@ -127,6 +127,15 @@ Always provide concise, visitor-friendly responses. Mention practical details li
                     await ws.send_wav_segment(wav_bytes, 16000, 1)
             except Exception:
                 pass
+            
+            # Wait for the first video frame to arrive from the server
+            if hasattr(avatar, "first_frame_event"):
+                # Wait with a timeout to prevent hanging if the server fails
+                try:
+                    await asyncio.wait_for(avatar.first_frame_event.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out waiting for first video frame, playing audio anyway")
+
             # Allow video to start now and flush buffered frames paced to FPS
             if hasattr(avatar, "start_video_now"):
                 asyncio.create_task(avatar.start_video_now())  # type: ignore

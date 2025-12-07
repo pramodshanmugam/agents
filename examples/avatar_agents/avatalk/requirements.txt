@@ -4,13 +4,13 @@ livekit-agents==1.2.16
 livekit-api==1.0.7
 
 # LiveKit Plugins for Avatalk Agent
--e git+https://github.com/pramodshanmugam/agents.git@0717aa217505ec993bfe82107551450cb6ecbabd#egg=livekit_plugins_avatalk&subdirectory=livekit-plugins/livekit-plugins-avatalk
+-e ../../../livekit-plugins/livekit-plugins-avatalk
 livekit-plugins-elevenlabs==1.2.16  # TTS (Text-to-Speech)
 livekit-plugins-deepgram==1.2.16     # STT (Speech-to-Text)
 livekit-plugins-openai==1.2.16       # LLM (GPT-4)
 
 # Dependencies for Avatalk Avatar Plugin
-pillow==12.0.0        # Image processing for avatar frames
+pillow==11.0.0        # Image processing for avatar frames
 aiohttp==3.13.2       # WebSocket client for Avatalk gateway
 
 # Utilities
