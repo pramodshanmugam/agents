@@ -1,14 +1,16 @@
 import logging
 import asyncio
 import os
+import aiohttp
+import base64
+import json
 
 from dotenv import load_dotenv
 
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, WorkerType, cli
 from livekit import rtc
 from livekit.agents.voice.room_io import RoomOutputOptions
-from livekit.plugins.avatalk.avatar import AvatarSession
-from livekit.plugins import elevenlabs
+from livekit.plugins import elevenlabs, deepgram, openai
 
 
 logger = logging.getLogger("avatalk-avatar-example")
@@ -17,14 +19,123 @@ logger.setLevel(logging.INFO)
 load_dotenv()
 
 
+class AvatalkWebSocketClient:
+    """Direct WebSocket client for sending audio to Go gateway"""
+    
+    def __init__(self, url: str, room_name: str, session_id: str):
+        self.url = url
+        self.room_name = room_name
+        self.session_id = session_id
+        self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self.session: aiohttp.ClientSession | None = None
+        self._read_task: asyncio.Task | None = None
+        
+    async def connect(self):
+        """Connect to Go gateway WebSocket"""
+        self.session = aiohttp.ClientSession()
+        # Add room parameter to WebSocket URL
+        ws_url = f"{self.url}?room={self.room_name}&session_id={self.session_id}"
+        logger.info(f"Connecting to Go gateway: {ws_url}")
+        self.ws = await self.session.ws_connect(ws_url)
+        logger.info("Connected to Go gateway WebSocket")
+        
+        # Wait for ConnectAck
+        async for msg in self.ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                if data.get("type") == "ConnectAck":
+                    logger.info(f"Received ConnectAck: {data}")
+                    break
+        
+        # Start background task to read messages (prevents write buffer from filling)
+        self._read_task = asyncio.create_task(self._read_messages())
+    
+    async def _read_messages(self):
+        """Background task to continuously read messages from WebSocket"""
+        try:
+            async for msg in self.ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    # Log received messages for debugging (without full content to avoid spam)
+                    data = json.loads(msg.data)
+                    msg_type = data.get("type", "unknown")
+                    # Only log message type, not content (AudioData contains large base64 images)
+                    if msg_type not in ["AudioData", "Frame"]:
+                        logger.debug(f"Received {msg_type} from Go gateway")
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    logger.error(f"WebSocket error: {self.ws.exception()}")
+                    break
+        except Exception as e:
+            logger.error(f"Error reading WebSocket messages: {e}")
+    
+    async def send_wav_segment(self, wav_bytes: bytes, sample_rate: int, num_channels: int):
+        """Send WAV audio segment to Go gateway"""
+        # Reconnect if WebSocket is closed or not connected
+        if not self.ws or self.ws.closed:
+            logger.info("WebSocket closed, reconnecting...")
+            await self.close()  # Clean up old connection
+            await self.connect()  # Reconnect
+            
+        if not self.ws:
+            logger.error("WebSocket not connected")
+            return
+            
+        # Send UploadWavStart
+        start_msg = {
+            "type": "UploadWavStart",
+            "sample_rate": sample_rate,
+            "channels": num_channels,
+            "total_bytes": len(wav_bytes)
+        }
+        await self.ws.send_str(json.dumps(start_msg))
+        
+        # Send WAV data in chunks
+        chunk_size = 128 * 1024  # 128KB chunks
+        for i in range(0, len(wav_bytes), chunk_size):
+            chunk = wav_bytes[i:i + chunk_size]
+            chunk_msg = {
+                "type": "UploadWavChunk",
+                "chunk_b64": base64.b64encode(chunk).decode("ascii")
+            }
+            await self.ws.send_str(json.dumps(chunk_msg))
+        
+        # Send UploadWavEnd
+        end_msg = {"type": "UploadWavEnd"}
+        await self.ws.send_str(json.dumps(end_msg))
+        logger.info(f"Sent {len(wav_bytes)} bytes of audio to Go gateway")
+    
+    async def close(self):
+        """Close WebSocket connection"""
+        if self._read_task:
+            self._read_task.cancel()
+            try:
+                await self._read_task
+            except asyncio.CancelledError:
+                pass
+        if self.ws:
+            await self.ws.close()
+        if self.session:
+            await self.session.close()
+
+
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
     
-    # Create ElevenLabs TTS with custom voice
+    # Get API keys for direct usage
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+    if not openai_api_key:
+        raise ValueError("OPENAI_API_KEY is not set")
+    
+    deepgram_api_key = os.getenv("DEEPGRAM_API_KEY")
+    if not deepgram_api_key:
+        raise ValueError("DEEPGRAM_API_KEY is not set")
+    
     elevenlabs_api_key = os.getenv("ELEVEN_API_KEY")
     if not elevenlabs_api_key:
         raise ValueError("ELEVEN_API_KEY is not set")
     
+    # Create plugin instances with direct API keys
+    custom_stt = deepgram.STT(api_key=deepgram_api_key)
+    custom_llm = openai.LLM(api_key=openai_api_key)
     custom_tts = elevenlabs.TTS(
         model="eleven_multilingual_v2",
         voice_id="nH3dKNst9otlofjj0qlP",
@@ -32,37 +143,29 @@ async def entrypoint(ctx: JobContext):
     )
     
     session = AgentSession(
-        # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
-        # See all available models at https://docs.livekit.io/agents/models/stt/
-        stt="deepgram/nova-2",
-        # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
-        # See all available models at https://docs.livekit.io/agents/models/llm/
-        llm="openai/gpt-4.1-mini",
-        # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
-        # Pass the custom TTS instance directly
+        # Speech-to-text (STT) - using direct Deepgram API
+        stt=custom_stt,
+        # Large Language Model (LLM) - using direct OpenAI API
+        llm=custom_llm,
+        # Text-to-speech (TTS) - using ElevenLabs
         tts=custom_tts,
-
         
-        # VAD and turn detection are used to determine when the user is speaking and when the agent should respond
-        # See more at https://docs.livekit.io/agents/build/turns
-        # turn_detection=MultilingualModel(),
-        # vad=ctx.proc.userdata["vad"],
-        # allow the LLM to generate a response while waiting for the end of turn
-        # See more at https://docs.livekit.io/agents/build/audio/#preemptive-generation
+        # VAD and turn detection
         preemptive_generation=False,
-        # sometimes background noise could interrupt the agent session, these are considered false positive interruptions
-        # when it's detected, you may resume the agent's speech
         resume_false_interruption=False,
         false_interruption_timeout=1.0,
     )
 
-    avatalk_ws_url = os.getenv("AVATALK_WS_URL")
-    if not avatalk_ws_url:
-        raise ValueError("AVATALK_WS_URL is not set")
-
-    # Start avatar first to have WS ready
-    avatar = AvatarSession()
-    await avatar.start(session, room=ctx.room)
+    avatalk_ws_url = os.getenv("AVATALK_WS_URL", "ws://localhost:8090/ws")
+    
+    # Connect to Go gateway WebSocket
+    # Go gateway will join LiveKit room directly and publish video/audio tracks
+    avatalk_client = AvatalkWebSocketClient(
+        url=avatalk_ws_url,
+        room_name=ctx.room.name,
+        session_id=ctx.job.id
+    )
+    await avatalk_client.connect()
 
     # Load MAP Bengaluru knowledge base
     kb_path = os.path.join(os.path.dirname(__file__), "map_bengaluru_knowledgebase_v1.json")
@@ -70,8 +173,8 @@ async def entrypoint(ctx: JobContext):
         import json
         kb_data = json.load(f)
     
-    # Custom Agent that mirrors TTS frames out-of-band without touching room output
-    class AvatalkTeeAgent(Agent):
+    # Custom Agent that sends audio to Go gateway
+    class AvatalkAgent(Agent):
         def __init__(self) -> None:
             instructions = """You are a friendly and knowledgeable museum assistant at the Museum of Art & Photography (MAP) in Bengaluru, India. Your role is to help visitors with information about the museum, its collection, exhibitions, events, facilities, and services.
 
@@ -89,12 +192,14 @@ Always provide concise, visitor-friendly responses. Mention practical details li
             super().__init__(instructions=instructions)
 
         async def tts_node(self, text_stream, model_settings):  # type: ignore[override]
-            # Buffer entire utterance (accept latency), send to Avatalk, then play audio aligned
+            # Buffer entire utterance, send to Go gateway, then play audio
             frames: list[rtc.AudioFrame] = []
             async for frame in super().tts_node(text_stream, model_settings):
                 frames.append(frame)
             if not frames:
                 return
+            
+            # Combine and resample to 16kHz mono for Go gateway
             combined = rtc.combine_audio_frames(frames)
             if combined.sample_rate != 16000 or combined.num_channels != 1:
                 resampler = rtc.AudioResampler(
@@ -111,31 +216,21 @@ Always provide concise, visitor-friendly responses. Mention practical details li
                     combined_16k = combined
             else:
                 combined_16k = combined
+            
+            # Convert to WAV and send to Go gateway
             wav_bytes = combined_16k.to_wav_bytes()
-            # Reset events and send to Avatalk
-            if hasattr(avatar, "first_frame_event"):
-                avatar.first_frame_event = asyncio.Event()
-            if hasattr(avatar, "allow_video_event"):
-                avatar.allow_video_event = asyncio.Event()
-            if hasattr(avatar, "first_frame_rendered_event"):
-                avatar.first_frame_rendered_event = asyncio.Event()
-                
             try:
-                from livekit.plugins.avatalk.ws_client import AvatalkWSClient  # type: ignore
-                ws = getattr(avatar, "_ws", None)
-                if ws is not None and isinstance(ws, AvatalkWSClient):
-                    await ws.send_wav_segment(wav_bytes, 16000, 1)
-            except Exception:
-                pass
-            # Allow video to start now and flush buffered frames paced to FPS
-            if hasattr(avatar, "start_video_now"):
-                asyncio.create_task(avatar.start_video_now())  # type: ignore
+                await avatalk_client.send_wav_segment(wav_bytes, 16000, 1)
+                logger.info("Sent audio to Go gateway for video generation")
+            except Exception as e:
+                logger.error(f"Failed to send audio to Go gateway: {e}")
+            
             # Play frames to room with natural pacing
             for f in frames:
                 yield f
 
     await session.start(
-        agent=AvatalkTeeAgent(),
+        agent=AvatalkAgent(),
         room=ctx.room,
         room_output_options=RoomOutputOptions(transcription_enabled=True),
     )
