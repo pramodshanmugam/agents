@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, WorkerType, cli
 from livekit import rtc
 from livekit.agents.voice.room_io import RoomOutputOptions
-from livekit.plugins import elevenlabs, deepgram, openai
+from livekit.plugins import deepgram, openai
 
 
 logger = logging.getLogger("avatalk-avatar-example")
@@ -129,17 +129,14 @@ async def entrypoint(ctx: JobContext):
     if not deepgram_api_key:
         raise ValueError("DEEPGRAM_API_KEY is not set")
     
-    elevenlabs_api_key = os.getenv("ELEVEN_API_KEY")
-    if not elevenlabs_api_key:
-        raise ValueError("ELEVEN_API_KEY is not set")
-    
     # Create plugin instances with direct API keys
     custom_stt = deepgram.STT(api_key=deepgram_api_key)
     custom_llm = openai.LLM(api_key=openai_api_key)
-    custom_tts = elevenlabs.TTS(
-        model="eleven_multilingual_v2",
-        voice_id="nH3dKNst9otlofjj0qlP",
-        api_key=elevenlabs_api_key,
+    
+    # Use OpenAI TTS (most stable option)
+    custom_tts = openai.TTS(
+        api_key=openai_api_key,
+        voice="alloy",  # Options: alloy, echo, fable, onyx, nova, shimmer
     )
     
     session = AgentSession(
@@ -167,16 +164,12 @@ async def entrypoint(ctx: JobContext):
     )
     await avatalk_client.connect()
 
-    # Load MAP Bengaluru knowledge base
-    kb_path = os.path.join(os.path.dirname(__file__), "map_bengaluru_knowledgebase_v1.json")
-    with open(kb_path, "r") as f:
-        import json
-        kb_data = json.load(f)
-    
+
     # Custom Agent that sends audio to Go gateway
     class AvatalkAgent(Agent):
         def __init__(self) -> None:
             instructions = """You are a friendly and knowledgeable museum assistant at the Museum of Art & Photography (MAP) in Bengaluru, India. Your role is to help visitors with information about the museum, its collection, exhibitions, events, facilities, and services.
+            ***NOTE***: Keep answers short and concise.
 
 Key information about MAP:
 - Located on Kasturba Road Cross, near Cubbon Park and MG Road
@@ -225,9 +218,9 @@ Always provide concise, visitor-friendly responses. Mention practical details li
             except Exception as e:
                 logger.error(f"Failed to send audio to Go gateway: {e}")
             
-            # Play frames to room with natural pacing
-            for f in frames:
-                yield f
+            # DO NOT play frames to room from Python
+            # Use Go gateway for aligned audio/video playback
+            pass
 
     await session.start(
         agent=AvatalkAgent(),
