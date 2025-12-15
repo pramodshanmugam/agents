@@ -56,52 +56,48 @@ class AvatalkWebSocketClient:
             async for msg in self.ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     # Log received messages for debugging (without full content to avoid spam)
-                    data = json.loads(msg.data)
-                    msg_type = data.get("type", "unknown")
-                    # Only log message type, not content (AudioData contains large base64 images)
-                    if msg_type not in ["AudioData", "Frame"]:
-                        logger.debug(f"Received {msg_type} from Go gateway")
+                    try:
+                        data = json.loads(msg.data)
+                        msg_type = data.get("type", "unknown")
+                        # Only log message type, not content (AudioData contains large base64 images)
+                        if msg_type not in ["AudioData", "Frame"]:
+                            logger.debug(f"Received {msg_type} from Go gateway")
+                    except json.JSONDecodeError:
+                        logger.warning(f"Received non-JSON message: {msg.data[:50]}...")
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     logger.error(f"WebSocket error: {self.ws.exception()}")
                     break
         except Exception as e:
             logger.error(f"Error reading WebSocket messages: {e}")
     
-    async def send_wav_segment(self, wav_bytes: bytes, sample_rate: int, num_channels: int):
-        """Send WAV audio segment to Go gateway"""
+    async def send_pcm_frame(self, pcm_bytes: bytes, sample_rate: int, num_channels: int, timestamp: int = 0):
+        """Send raw PCM frame to Go gateway as binary message"""
         # Reconnect if WebSocket is closed or not connected
         if not self.ws or self.ws.closed:
             logger.info("WebSocket closed, reconnecting...")
-            await self.close()  # Clean up old connection
-            await self.connect()  # Reconnect
+            try:
+                if self.session and not self.session.closed:
+                    await self.session.close()
+                await self.connect()  # Reconnect
+            except Exception as e:
+                logger.error(f"Failed to reconnect: {e}")
+                return
             
         if not self.ws:
             logger.error("WebSocket not connected")
             return
             
-        # Send UploadWavStart
-        start_msg = {
-            "type": "UploadWavStart",
-            "sample_rate": sample_rate,
-            "channels": num_channels,
-            "total_bytes": len(wav_bytes)
-        }
-        await self.ws.send_str(json.dumps(start_msg))
+        # Create binary payload
+        # Header: [Message Type (1 byte)] [Reserved (3 bytes)]
+        # Type 0x01 = data
+        header = bytearray([0x01, 0x00, 0x00, 0x00]) 
+        payload = header + pcm_bytes
         
-        # Send WAV data in chunks
-        chunk_size = 128 * 1024  # 128KB chunks
-        for i in range(0, len(wav_bytes), chunk_size):
-            chunk = wav_bytes[i:i + chunk_size]
-            chunk_msg = {
-                "type": "UploadWavChunk",
-                "chunk_b64": base64.b64encode(chunk).decode("ascii")
-            }
-            await self.ws.send_str(json.dumps(chunk_msg))
-        
-        # Send UploadWavEnd
-        end_msg = {"type": "UploadWavEnd"}
-        await self.ws.send_str(json.dumps(end_msg))
-        logger.info(f"Sent {len(wav_bytes)} bytes of audio to Go gateway")
+        # Send as binary message
+        try:
+            await self.ws.send_bytes(payload)
+        except Exception as e:
+            logger.error(f"Failed to send PCM frame: {e}")
     
     async def close(self):
         """Close WebSocket connection"""
@@ -185,38 +181,38 @@ Always provide concise, visitor-friendly responses. Mention practical details li
             super().__init__(instructions=instructions)
 
         async def tts_node(self, text_stream, model_settings):  # type: ignore[override]
-            # Buffer entire utterance, send to Go gateway, then play audio
-            frames: list[rtc.AudioFrame] = []
-            async for frame in super().tts_node(text_stream, model_settings):
-                frames.append(frame)
-            if not frames:
-                return
-            
-            # Combine and resample to 16kHz mono for Go gateway
-            combined = rtc.combine_audio_frames(frames)
-            if combined.sample_rate != 16000 or combined.num_channels != 1:
-                resampler = rtc.AudioResampler(
-                    input_rate=combined.sample_rate,
-                    output_rate=16000,
-                    num_channels=1,
-                    quality=rtc.AudioResamplerQuality.HIGH,
-                )
-                resampled_frames = resampler.push(combined)
-                resampled_frames.extend(resampler.flush())
-                if resampled_frames:
-                    combined_16k = rtc.combine_audio_frames(resampled_frames)
-                else:
-                    combined_16k = combined
-            else:
-                combined_16k = combined
-            
-            # Convert to WAV and send to Go gateway
-            wav_bytes = combined_16k.to_wav_bytes()
+            """
+            Stream PCM audio frames directly to Go gateway.
+            Resamples to 16000Hz to match gateway expectations.
+            """
+            resampler = None
             try:
-                await avatalk_client.send_wav_segment(wav_bytes, 16000, 1)
-                logger.info("Sent audio to Go gateway for video generation")
+                async for frame in super().tts_node(text_stream, model_settings):
+                    if resampler is None:
+                        resampler = rtc.AudioResampler(input_rate=frame.sample_rate, output_rate=16000)
+
+                    # Resample to 16kHz
+                    # AudioResampler.push returns a list of AudioFrames (usually one)
+                    resampled_frames = resampler.push(frame)
+                    for resampled_frame in resampled_frames:
+                        await avatalk_client.send_pcm_frame(
+                            pcm_bytes=resampled_frame.data,
+                            sample_rate=resampled_frame.sample_rate,
+                            num_channels=resampled_frame.num_channels
+                        )
+                
+                # Flush resampler
+                if resampler:
+                    flush_frames = resampler.flush()
+                    for resampled_frame in flush_frames:
+                        await avatalk_client.send_pcm_frame(
+                            pcm_bytes=resampled_frame.data,
+                            sample_rate=resampled_frame.sample_rate,
+                            num_channels=resampled_frame.num_channels
+                        )
+                    
             except Exception as e:
-                logger.error(f"Failed to send audio to Go gateway: {e}")
+                logger.error(f"TTS Node Error: {e}")
             
             # DO NOT play frames to room from Python
             # Use Go gateway for aligned audio/video playback
