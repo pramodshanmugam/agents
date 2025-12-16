@@ -10,7 +10,8 @@ from dotenv import load_dotenv
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, WorkerType, cli
 from livekit import rtc
 from livekit.agents.voice.room_io import RoomOutputOptions
-from livekit.plugins import deepgram, openai
+from livekit.plugins import deepgram, openai, silero
+from openai import AsyncOpenAI
 
 
 logger = logging.getLogger("avatalk-avatar-example")
@@ -102,6 +103,13 @@ class AvatalkWebSocketClient:
         end_msg = {"type": "UploadWavEnd"}
         await self.ws.send_str(json.dumps(end_msg))
         logger.info(f"Sent {len(wav_bytes)} bytes of audio to Go gateway")
+
+    async def send_cancel(self):
+        """Send Cancel message to Go gateway to flush queues"""
+        if self.ws and not self.ws.closed:
+            msg = {"type": "Cancel"}
+            await self.ws.send_str(json.dumps(msg))
+            logger.info("Sent Cancel to Go gateway")
     
     async def close(self):
         """Close WebSocket connection"""
@@ -133,6 +141,9 @@ async def entrypoint(ctx: JobContext):
     custom_stt = deepgram.STT(api_key=deepgram_api_key)
     custom_llm = openai.LLM(api_key=openai_api_key)
     
+    # Direct OpenAI Client for lower latency TTS
+    aclient = AsyncOpenAI(api_key=openai_api_key)
+    
     # Use OpenAI TTS (most stable option)
     custom_tts = openai.TTS(
         api_key=openai_api_key,
@@ -148,6 +159,7 @@ async def entrypoint(ctx: JobContext):
         tts=custom_tts,
         
         # VAD and turn detection
+        vad=silero.VAD.load(),
         preemptive_generation=False,
         resume_false_interruption=False,
         false_interruption_timeout=1.0,
@@ -163,6 +175,49 @@ async def entrypoint(ctx: JobContext):
         session_id=ctx.job.id
     )
     await avatalk_client.connect()
+
+    # Hook into user speech start to flush Go gateway
+    # We listen to "user_state_changed" to detect when the user starts speaking.
+    import time
+    last_cancel_time = 0.0
+    
+    @session.on("user_state_changed")
+    def on_user_state_changed(event):
+        nonlocal last_cancel_time
+        logger.info(f"User state changed: {event.old_state} -> {event.new_state}")
+        
+        if event.new_state == "speaking":
+            now = time.time()
+            # Debounce: only cancel if we haven't cancelled recently (e.g. 1.0s)
+            if now - last_cancel_time > 1.0:
+                logger.info("User started speaking (debounced) - sending Cancel to Gateway")
+                asyncio.create_task(avatalk_client.send_cancel())
+                last_cancel_time = now
+            else:
+                logger.info("User started speaking - skipping Cancel (throttled)")
+            
+    # Ensure we don't listen to the Gateway's audio (Echo prevention)
+    def ignore_gateway_tracks(participant: rtc.RemoteParticipant):
+        if participant.identity.startswith(f"avatalk-gateway"):
+            logger.info(f"Found Gateway participant {participant.identity}, unsubscribing from audio")
+            for pub in participant.track_publications.values():
+                if pub.kind == rtc.TrackKind.KIND_AUDIO:
+                    pub.set_subscribed(False)
+                    logger.info(f"Unsubscribed from gateway audio track {pub.sid}")
+
+    @ctx.room.on("participant_connected")
+    def on_participant_connected(participant: rtc.RemoteParticipant):
+        ignore_gateway_tracks(participant)
+        
+    @ctx.room.on("track_published")
+    def on_track_published(pub: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant):
+        if participant.identity.startswith(f"avatalk-gateway") and pub.kind == rtc.TrackKind.KIND_AUDIO:
+            pub.set_subscribed(False)
+            logger.info(f"Unsubscribed from new gateway audio track {pub.sid}")
+            
+    # Check existing participants
+    for p in ctx.room.remote_participants.values():
+        ignore_gateway_tracks(p)
 
 
     # Custom Agent that sends audio to Go gateway
@@ -185,41 +240,37 @@ Always provide concise, visitor-friendly responses. Mention practical details li
             super().__init__(instructions=instructions)
 
         async def tts_node(self, text_stream, model_settings):  # type: ignore[override]
-            # Buffer entire utterance, send to Go gateway, then play audio
-            frames: list[rtc.AudioFrame] = []
-            async for frame in super().tts_node(text_stream, model_settings):
-                frames.append(frame)
-            if not frames:
+            # Accumulate text first (latency trade-off: wait for full sentence vs stream chunks)
+            # For OpenAI TTS API, we need the full text for a segment.
+            text = ""
+            async for chunk in text_stream:
+                text += chunk
+            
+            if not text.strip():
                 return
-            
-            # Combine and resample to 16kHz mono for Go gateway
-            combined = rtc.combine_audio_frames(frames)
-            if combined.sample_rate != 16000 or combined.num_channels != 1:
-                resampler = rtc.AudioResampler(
-                    input_rate=combined.sample_rate,
-                    output_rate=16000,
-                    num_channels=1,
-                    quality=rtc.AudioResamplerQuality.HIGH,
-                )
-                resampled_frames = resampler.push(combined)
-                resampled_frames.extend(resampler.flush())
-                if resampled_frames:
-                    combined_16k = rtc.combine_audio_frames(resampled_frames)
-                else:
-                    combined_16k = combined
-            else:
-                combined_16k = combined
-            
-            # Convert to WAV and send to Go gateway
-            wav_bytes = combined_16k.to_wav_bytes()
+
             try:
-                await avatalk_client.send_wav_segment(wav_bytes, 16000, 1)
-                logger.info("Sent audio to Go gateway for video generation")
+                # Direct OpenAI API call - returns raw WAV bytes (24kHz by default)
+                # We send this directly to Go, which handles resampling to 16kHz
+                response = await aclient.audio.speech.create(
+                    model="tts-1",
+                    voice="alloy",
+                    input=text,
+                    response_format="pcm"
+                )
+                
+                # Get bytes directly
+                wav_bytes = response.read()
+                
+                # Send to Go gateway (assuming 24kHz input, Go resamples)
+                # We pass 24000 as sample rate so Go knows source format
+                await avatalk_client.send_wav_segment(wav_bytes, 24000, 1)
+                logger.info(f"Sent {len(wav_bytes)} bytes of raw OpenAI audio to Go gateway")
+                
             except Exception as e:
-                logger.error(f"Failed to send audio to Go gateway: {e}")
+                logger.error(f"Failed to generate/send audio: {e}")
             
             # DO NOT play frames to room from Python
-            # Use Go gateway for aligned audio/video playback
             pass
 
     await session.start(
